@@ -19,6 +19,8 @@ from typing import Iterable
 from urllib.parse import urlparse
 
 IIS_VERSION_REGEX = re.compile(r"Microsoft-IIS(?:/([\d.]+))?", re.IGNORECASE)
+HTTPAPI_REGEX = re.compile(r"Microsoft-HTTPAPI(?:/([\d.]+))?", re.IGNORECASE)
+H3_ALTSVC_REGEX = re.compile(r"\bh3(?:-\d+)?=", re.IGNORECASE)
 
 IIS_OS_MAP: dict[str, str] = {
     "10.0": "Windows Server 2016/2019/2022/2025 or Windows 10/11",
@@ -51,6 +53,10 @@ class ScanResult:
     server_header: str
     x_powered_by: str
     x_aspnet_version: str
+    http2_enabled: bool
+    http3_advertised: bool
+    iis2bleed_status: str
+    iis2bleed_note: str
     error: str
 
     @property
@@ -142,6 +148,65 @@ def _make_request(
         conn.close()
 
 
+def _probe_http2_alpn(host: str, port: int, timeout: float, verify_ssl: bool) -> bool:
+    """Passively check whether an HTTPS endpoint negotiates HTTP/2 (h2) via TLS ALPN."""
+    context = ssl.create_default_context()
+    if not verify_ssl:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=host) as ssock:
+                return ssock.selected_alpn_protocol() == "h2"
+    except Exception:
+        return False
+
+
+def assess_iis2bleed(
+    is_iis: bool,
+    uses_httpsys: bool,
+    server_header: str,
+    x_powered_by: str,
+    x_aspnet_version: str,
+    scheme: str,
+    http2_enabled: bool,
+    http3_advertised: bool,
+) -> tuple[str, str]:
+    """Passive exposure assessment for CVE-2026-145705 (IIS2Bleed) without triggering the flaw."""
+    aspnet_detected = bool(x_aspnet_version) or ("asp.net" in x_powered_by.lower())
+    h2_or_h3 = http2_enabled or http3_advertised
+
+    if uses_httpsys:
+        if h2_or_h3:
+            protos = "/".join(
+                p for p, enabled in (("HTTP/2", http2_enabled), ("HTTP/3", http3_advertised)) if enabled
+            )
+            aspnet_note = "; ASP.NET detected (elevated RCE risk if unpatched)" if aspnet_detected else ""
+            return (
+                "POTENTIALLY_EXPOSED",
+                f"IIS/HTTP.sys with {protos} enabled{aspnet_note}; verify Dec 2026 Windows update "
+                f"(CVE-2026-145705) is installed or disable HTTP/2 & HTTP/3",
+            )
+        if scheme == "http":
+            return (
+                "MITIGATED_HTTP1_ONLY",
+                "HTTP/1.1 only on this port; check HTTPS port for HTTP/2/3 and verify Dec 2026 patch (CVE-2026-145705)",
+            )
+        return (
+            "MITIGATED_HTTP1_ONLY",
+            "HTTP/2 and HTTP/3 not offered on this endpoint; still verify Dec 2026 patch (CVE-2026-145705)",
+        )
+
+    if not server_header and h2_or_h3:
+        return (
+            "UNKNOWN_SERVER_HEADER",
+            "HTTP/2 or HTTP/3 enabled but Server header is hidden; verify on host if running IIS/HTTP.sys",
+        )
+
+    return ("NOT_APPLICABLE", "Not identified as IIS/HTTP.sys")
+
+
 def scan_endpoint(
     target: str,
     host: str,
@@ -176,17 +241,36 @@ def scan_endpoint(
             server_header="",
             x_powered_by="",
             x_aspnet_version="",
+            http2_enabled=False,
+            http3_advertised=False,
+            iis2bleed_status="",
+            iis2bleed_note="",
             error=f"{type(exc).__name__}: {exc}",
         )
 
     server_header = headers.get("server", "")
     x_powered_by = headers.get("x-powered-by", "")
     x_aspnet_version = headers.get("x-aspnet-version", "")
+    alt_svc = headers.get("alt-svc", "")
 
     match = IIS_VERSION_REGEX.search(server_header)
     is_iis = match is not None
+    uses_httpsys = is_iis or (HTTPAPI_REGEX.search(server_header) is not None)
     iis_version = (match.group(1) or "unknown") if match else ""
     os_hint = IIS_OS_MAP.get(iis_version, "") if is_iis else ""
+
+    http2_enabled = _probe_http2_alpn(host, port, timeout, verify_ssl) if scheme == "https" else False
+    http3_advertised = H3_ALTSVC_REGEX.search(alt_svc) is not None
+    iis2bleed_status, iis2bleed_note = assess_iis2bleed(
+        is_iis=is_iis,
+        uses_httpsys=uses_httpsys,
+        server_header=server_header,
+        x_powered_by=x_powered_by,
+        x_aspnet_version=x_aspnet_version,
+        scheme=scheme,
+        http2_enabled=http2_enabled,
+        http3_advertised=http3_advertised,
+    )
 
     return ScanResult(
         timestamp=timestamp,
@@ -202,6 +286,10 @@ def scan_endpoint(
         server_header=server_header,
         x_powered_by=x_powered_by,
         x_aspnet_version=x_aspnet_version,
+        http2_enabled=http2_enabled,
+        http3_advertised=http3_advertised,
+        iis2bleed_status=iis2bleed_status,
+        iis2bleed_note=iis2bleed_note,
         error="",
     )
 
@@ -233,13 +321,16 @@ def save_results(results: list[ScanResult], output_path: Path) -> None:
                 extra = f" | X-Powered-By: {r.x_powered_by}" if r.x_powered_by else ""
                 lines.append(
                     f"{endpoint} | IP: {r.resolved_ip or 'N/A'} | HTTP {r.status_code} | "
-                    f"IIS {r.iis_version}{os_part} | Server: {r.server_header}{extra}"
+                    f"IIS {r.iis_version}{os_part} | Server: {r.server_header}{extra} | "
+                    f"H2:{r.http2_enabled} H3:{r.http3_advertised} | "
+                    f"IIS2Bleed: {r.iis2bleed_status} ({r.iis2bleed_note})"
                 )
             else:
                 srv = r.server_header or "<hidden/none>"
                 lines.append(
                     f"{endpoint} | IP: {r.resolved_ip or 'N/A'} | HTTP {r.status_code} | "
-                    f"Not IIS | Server: {srv}"
+                    f"Not IIS | Server: {srv} | H2:{r.http2_enabled} H3:{r.http3_advertised} | "
+                    f"IIS2Bleed: {r.iis2bleed_status}"
                 )
         output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     else:
@@ -257,16 +348,26 @@ def print_summary(results: Iterable[ScanResult]) -> None:
         print("No targets scanned.")
         return
 
-    print(f"\n{'Endpoint':<35} {'IP':<16} {'Status':<7} {'IIS Version':<12} {'Server / Error'}")
-    print("-" * 100)
+    print(
+        f"\n{'Endpoint':<30} {'IP':<16} {'Status':<7} {'IIS':<8} "
+        f"{'H2/H3':<7} {'IIS2Bleed (CVE-2026-145705)':<28} {'Server / Error'}"
+    )
+    print("-" * 130)
     for r in rows:
         endpoint = r.endpoint
         status = str(r.status_code) if r.status_code is not None else "ERR"
         iis = r.iis_version if r.is_iis else "-"
+        protos = ",".join(
+            p for p, on in (("H2", r.http2_enabled), ("H3", r.http3_advertised)) if on
+        ) or "H1"
+        bleed = r.iis2bleed_status or "-"
         detail = r.error if r.error else (r.server_header or "<no Server header>")
         if r.os_hint:
             detail = f"{detail} ({r.os_hint})"
-        print(f"{endpoint:<35} {(r.resolved_ip or '-'):<16} {status:<7} {iis:<12} {detail}")
+        print(
+            f"{endpoint:<30} {(r.resolved_ip or '-'):<16} {status:<7} {iis:<8} "
+            f"{protos:<7} {bleed:<28} {detail}"
+        )
 
 
 def parse_ports(port_str: str) -> list[int]:
